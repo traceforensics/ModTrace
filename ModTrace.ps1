@@ -5,6 +5,7 @@ param(
     [switch]$SinInternet,
     [switch]$Megabase,
     [string]$Exportar,
+    [string]$JavaLimpio,
     [string]$Firmas,
     [switch]$NoPause
 )
@@ -101,7 +102,7 @@ function Write-Field([string]$Label, $Valor, [string]$Color = 'White', [string]$
 $script:Hallazgos = New-Object System.Collections.Generic.List[object]
 $script:Omitido = New-Object System.Collections.Generic.List[string]
 $script:WindowsClientEvidence = New-Object System.Collections.Generic.List[object]
-$script:Omitido.Add('Not reviewed in this build: USN Journal, BAM, UserAssist, Amcache, Recycle Bin $I metadata, Defender logs, forensic-service/time-change tampering, DcomLaunch traces, autoclicker profiles, and full launcher versions/libraries/config trees beyond artifacts directly referenced by JVM or Prefetch.')
+$script:Omitido.Add('Not reviewed in this build: USN Journal, BAM, UserAssist, Amcache, Recycle Bin $I metadata, Defender logs, forensic-service/time-change tampering, autoclicker profiles, and full launcher versions/libraries/config trees beyond artifacts directly referenced by JVM or Prefetch.')
 $script:Omitido.Add('Manual mapping, kernel-level or external cheats, erased traces, and classes no longer present in readable process memory may not be detected.')
 $script:InjectionEvidenceByPid = @{}
 $script:MemoryBytesByPid = @{}
@@ -1160,12 +1161,31 @@ $carpetas = New-Object System.Collections.Generic.List[string]
 $extra = New-Object System.Collections.Generic.List[object]
 $gameDirs = New-Object System.Collections.Generic.List[string]
 
+function Show-Carga([int]$Porcentaje, [string]$Etapa) {
+    Write-Progress -Activity 'ModTrace' -Status "$Etapa ($Porcentaje%)" -PercentComplete $Porcentaje
+}
+Show-Carga 5 'Buscando procesos de Java'
 Show-Header '01' 'MINECRAFT PROCESS'
 $interactive = $false
 try { $null = $Host.UI.RawUI; $interactive = $true } catch {}
 $javaProcesos = @()
 try { $javaProcesos = @(Get-CimInstance Win32_Process -Filter "Name='javaw.exe' OR Name='java.exe'" -ErrorAction Stop) }
 catch { $script:Omitido.Add('No se pudo consultar Win32_Process; no se analizaron procesos JVM') }
+$nombresPf = New-Object System.Collections.Generic.List[string]
+$nombresPf.Add('JAVA.EXE'); $nombresPf.Add('JAVAW.EXE')
+foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+    try {
+        if (-not $p.Path -or [IO.Path]::GetFileName($p.Path) -match '^(?i)javaw?\.exe$') { continue }
+        $original = [string][Diagnostics.FileVersionInfo]::GetVersionInfo($p.Path).OriginalFilename
+        if ($original -notmatch '^(?i)javaw?\.exe$') { continue }
+        $javaProcesos += Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction Stop
+        $nombresPf.Add([IO.Path]::GetFileName($p.Path).ToUpper())
+        Add-Hallazgo AMARILLO PROCESO $p.Path "es $original ejecutandose con otro nombre (PID $($p.Id))"
+    }
+    catch {}
+}
+$patronPf = '(?i)^(' + (($nombresPf | Select-Object -Unique | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')-'
+
 $candidatosMinecraft = @(
     foreach ($proceso in $javaProcesos) {
         $candidato = Get-MinecraftCandidate $proceso
@@ -1415,10 +1435,30 @@ try {
     $disfrazados = 0
     $prefetchDuplicados = 0
     $allPrefetchFiles = @(Get-ChildItem "$env:SystemRoot\Prefetch\*.pf" -Force -ErrorAction Stop)
+    foreach ($x in @($allPrefetchFiles | Where-Object { $_.Name -match $patronPf })) {
+        if ($x.Attributes -band ([IO.FileAttributes]'ReadOnly, Hidden')) {
+            Write-Bar "Prefetch alterado: $($x.Name) tiene atributos $($x.Attributes)" 'Yellow' -Always
+            Add-Hallazgo AMARILLO JAVA_CAMBIADO $x.FullName ".pf de Java con atributos $($x.Attributes)" $x.LastWriteTime
+        }
+    }
+    $inicioInstancia = $javas | ForEach-Object { $_.CreationDate } | Where-Object { $_ } | Sort-Object | Select-Object -First 1
+    if ($inicioInstancia) {
+        $allPrefetchFiles = @($allPrefetchFiles | Where-Object { $_.LastWriteTime -ge $inicioInstancia })
+        $cuantosJava = @($allPrefetchFiles | Where-Object { $_.Name -match $patronPf }).Count
+        Write-Bar "Prefetch java/javaw modificados desde ${inicioInstancia}: $cuantosJava" 'Gray' -Always
+        foreach ($x in ($allPrefetchFiles | Where-Object { $_.Name -match $patronPf } | Sort-Object LastWriteTime)) {
+            Write-Host ('    {0:HH:mm:ss}  {1}' -f $x.LastWriteTime, $x.Name)
+            Add-Hallazgo INFO PREFETCH_SESION $x.Name '.pf modificado desde que abrio javaw; no prueba vinculo con el juego' $x.LastWriteTime
+        }
+    }
+    else {
+        $allPrefetchFiles = @()
+        $script:Omitido.Add('Prefetch: sin hora de inicio de javaw, no se puede limitar a la instancia')
+    }
     $prefetchRuleSignatures = @($externalSignatures | Where-Object Type -in 'file', 'folder')
     if (-not $prefetchRuleSignatures.Count) {
         $script:Omitido.Add('Non-Java Prefetch history was not matched: no sourced file/folder indicators were configured')
-        $prefetchFiles = @($allPrefetchFiles | Where-Object Name -match '(?i)^JAVA(?:W)?\.EXE-')
+        $prefetchFiles = @($allPrefetchFiles | Where-Object Name -match $patronPf)
     }
     else {
         $prefetchFiles = $allPrefetchFiles
@@ -1490,6 +1530,7 @@ function Add-JarTree($Jar, $Destination) {
     $Destination.Add($Jar)
     foreach ($dependencia in $Jar.Dependencias) { Add-JarTree $dependencia $Destination }
 }
+Show-Carga 35 'Abriendo los JAR'
 foreach ($jarRaiz in $jars) { Add-JarTree $jarRaiz $arbolJars }
 $jars = @($arbolJars.ToArray())
 foreach ($jar in $jars) { $Motor::ValidarMetadatos($jar) }
@@ -1556,6 +1597,7 @@ $tabla = New-Object System.Collections.Generic.List[object]
 $script:CodigoDetectado = New-Object System.Collections.Generic.List[object]
 $script:JarEvidence = New-Object System.Collections.Generic.List[object]
 $script:MemoryClientMarkers = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+Show-Carga 45 'Analizando los JAR'
 foreach ($r in $jars) {
     $sourceRoot = $r.Ruta
     if ($r.EsAnidado) { $sourceRoot = $r.Contenedor }
@@ -1992,6 +2034,7 @@ else {
 }
 $allClientEvidence = @($tabla | ForEach-Object { $_.ClientEvidence }) + @($script:WindowsClientEvidence.ToArray())
 $clientSummary = New-Object System.Collections.Generic.List[object]
+Show-Carga 60 'Correlacionando resultados'
 foreach ($client in $requestedClients) {
     $evidence = @($allClientEvidence | Where-Object { (Get-ClientKey ([string]$_.Client)) -eq (Get-ClientKey $client) })
     $clientSummary.Add([pscustomobject]@{
@@ -2044,6 +2087,51 @@ function Test-Firma([string]$p) {
     }
     $script:ModuleSignatureCache[$p]
 }
+$codigoDescargas = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MtDescargas {
+    [DllImport("ntdll.dll")] static extern void RtlGetUnloadEventTraceEx(out IntPtr tam, out IntPtr num, out IntPtr traza);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint a, bool h, int id);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr p, IntPtr dir, byte[] buf, IntPtr len, out IntPtr leidos);
+    static byte[] Leer(IntPtr p, IntPtr dir, int n) {
+        byte[] b = new byte[n]; IntPtr r;
+        if (!ReadProcessMemory(p, dir, b, new IntPtr(n), out r)) throw new IOException("No se pudo leer la memoria");
+        return b;
+    }
+    // ntdll se carga en la misma direccion en todos los procesos de 64 bits de un mismo arranque
+    public static string[] Listar(int id) {
+        IntPtr pTam, pNum, pTraza;
+        RtlGetUnloadEventTraceEx(out pTam, out pNum, out pTraza);
+        IntPtr p = OpenProcess(0x0410, false, id);
+        if (p == IntPtr.Zero) throw new IOException("No se pudo abrir el proceso");
+        try {
+            int tam = BitConverter.ToInt32(Leer(p, pTam, 4), 0);
+            int num = BitConverter.ToInt32(Leer(p, pNum, 4), 0);
+            IntPtr baseTraza = new IntPtr(BitConverter.ToInt64(Leer(p, pTraza, 8), 0));
+            List<string> r = new List<string>();
+            if (baseTraza == IntPtr.Zero) return r.ToArray();
+            if (tam < 92 || tam > 512 || num < 1 || num > 1024) throw new IOException("Formato de traza inesperado");
+            byte[] d = Leer(p, baseTraza, tam * num);
+            for (int i = 0; i < num; i++) {
+                int o = i * tam;
+                if (BitConverter.ToInt64(d, o) == 0) continue;
+                string nombre = Encoding.Unicode.GetString(d, o + 28, 64).Split('\0')[0];
+                r.Add(BitConverter.ToUInt32(d, o + 16) + "|" + nombre);
+            }
+            return r.ToArray();
+        } finally { CloseHandle(p); }
+    }
+}
+'@
+try { if (-not ('MtDescargas' -as [type])) { Add-Type -TypeDefinition $codigoDescargas -ErrorAction Stop } }
+catch { $script:Omitido.Add("DLL descargadas: no se pudo compilar el lector: $($_.Exception.Message)") }
+
+Show-Carga 15 'Analizando el proceso javaw'
 foreach ($j in $javas) {
     $procId = [int]$j.ProcessId
     try { $proc = Get-Process -Id $procId -ErrorAction Stop; $modulos = @($proc.Modules) } catch { $script:Omitido.Add("Modulos del PID $procId"); continue }
@@ -2077,6 +2165,20 @@ foreach ($j in $javas) {
                 Add-Hallazgo AMARILLO CARGADO_EN_JAVAW $p "DLL con firma '$estado' en ruta de usuario; Java y componentes legitimos tambien pueden cargar o extraer DLL aqui"
             }
         }
+    }
+    if ([Environment]::Is64BitProcess -and ('MtDescargas' -as [type])) {
+        try {
+            $cargados = @($modulos | ForEach-Object { $_.ModuleName })
+            $dirsNormales = @("$env:SystemRoot\System32")
+            if ($proc.Path) { $dirsNormales += Split-Path -Parent $proc.Path }
+            foreach ($linea in @([MtDescargas]::Listar($procId))) {
+                $orden, $nombre = $linea.Split('|', 2)
+                if ($cargados -contains $nombre) { continue }
+                if ($dirsNormales | Where-Object { Test-Path -LiteralPath (Join-Path $_ $nombre) }) { continue }
+                Add-Hallazgo AMARILLO INYECCION "PID $procId $nombre" "DLL cargada y luego descargada de javaw (orden $orden); no esta en System32 ni junto a Java. Requiere contexto: librerias legitimas tambien se descargan"
+            }
+        }
+        catch { $script:Omitido.Add("DLL descargadas del PID ${procId}: $($_.Exception.GetBaseException().Message)") }
     }
     if ([Environment]::Is64BitProcess) {
         try {
@@ -2241,6 +2343,722 @@ foreach ($marcador in $script:MemoryClientMarkers) {
             Add-Hallazgo AMARILLO CORRELACION_ARCHIVO $archivo.Ruta "marcador '$marcador' en memoria y en el origen del archivo; tambien hay carga dinamica y recursos opacos. Sospecha prioritaria AMARILLA, requiere revision y no es prueba definitiva"
         }
     }
+}
+
+Show-Carga 70 'Leyendo el USN Journal (puede tardar varios minutos)'
+$leidasUsn = 0
+$conocidos = @($nombresPf)
+try {
+    $registros = @(& fsutil.exe usn readjournal C: csv 2>$null | ForEach-Object {
+            if ((++$leidasUsn % 20000) -eq 0) { Show-Carga 70 "USN Journal: $leidasUsn lineas leidas" }
+            $_
+        } | Select-String -Pattern ',"?javaw?\.exe(-[0-9a-f]{8}\.pf)?"?,')
+    if ($LASTEXITCODE -ne 0 -and -not $registros.Count) { throw 'no se pudo leer (ejecutar como administrador)' }
+    $cambios = @{}
+    foreach ($r in $registros) {
+        $linea = $r.Line
+        $motivo = [regex]::Match($linea, '0x[0-9a-fA-F]{8}').Value
+        $id = [regex]::Match($linea, '\b[0-9a-fA-F]{32}\b').Value
+        if (-not $motivo -or -not $id) { continue }
+        $bits = [Convert]::ToInt64($motivo, 16)
+        $accion = if ($bits -band 0x1000) { 'renombrado' } elseif ($bits -band 0x200) { 'eliminado' } else { $null }
+        if (-not $accion) { continue }
+        $hora = $null
+        foreach ($campo in ($linea -split ',')) {
+            $f = [datetime]::MinValue
+            if ($campo -match '\d+:\d+' -and [datetime]::TryParse($campo.Trim('"'), [ref]$f)) { $hora = $f; break }
+        }
+        $cambios["$id|$accion"] = [pscustomobject]@{ Id = $id; Accion = $accion; Hora = $hora; Nombre = ($linea -split ',')[1].Trim('"') }
+    }
+    foreach ($c in $cambios.Values) {
+        Write-Bar "USN: $($c.Nombre) $($c.Accion) $($c.Hora)" 'Yellow' -Always
+        if ($c.Nombre -match '\.pf$') {
+            Add-Hallazgo AMARILLO JAVA_CAMBIADO "$($c.Nombre) (ID $($c.Id))" ".pf de Java $($c.Accion) segun el USN Journal; revisar quien lo hizo" $c.Hora
+            continue
+        }
+        if ($c.Accion -eq 'eliminado') {
+            Add-Hallazgo AMARILLO JAVA_CAMBIADO "$($c.Nombre) (ID $($c.Id))" 'archivo eliminado segun el USN Journal; actualizar o desinstalar Java tambien lo hace' $c.Hora
+            continue
+        }
+        $respuesta = [string](& fsutil.exe file queryfilenamebyid 'C:\' "0x$($c.Id)" 2>$null)
+        $actual = [regex]::Match($respuesta, '[A-Za-z]:\\.*$').Value.Trim()
+        if (-not $actual) {
+            Add-Hallazgo AMARILLO JAVA_CAMBIADO "$($c.Nombre) (ID $($c.Id))" 'fue renombrado y ya no se encuentra el archivo' $c.Hora
+            continue
+        }
+        $nuevo = [IO.Path]::GetFileName($actual)
+        if ($nuevo -ieq $c.Nombre) {
+            Add-Hallazgo INFO JAVA_CAMBIADO $actual 'se movio o renombro y hoy conserva el mismo nombre' $c.Hora
+            continue
+        }
+        $nombresPf.Add($nuevo.ToUpper())
+        Add-Hallazgo AMARILLO JAVA_CAMBIADO $actual "antes se llamaba $($c.Nombre); se buscan sus .pf como si fuera Java" $c.Hora
+    }
+}
+catch { $script:Omitido.Add("USN Journal: $($_.Exception.Message)") }
+if ($null -ne $cambios -and -not $cambios.Count) { Write-Bar 'USN: sin java/javaw ni sus .pf eliminados o renombrados' 'Gray' -Always }
+$desdeUsn = $javas | ForEach-Object { $_.CreationDate } | Where-Object { $_ } | Sort-Object | Select-Object -First 1
+if ($desdeUsn) {
+    foreach ($nombre in @($nombresPf | Where-Object { $conocidos -notcontains $_ } | Select-Object -Unique)) {
+        Get-ChildItem "$env:SystemRoot\Prefetch\*.pf" -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match ('^' + [regex]::Escape($nombre) + '-') -and $_.LastWriteTime -ge $desdeUsn } |
+            ForEach-Object { Add-Hallazgo AMARILLO PREFETCH_SESION $_.Name "Java renombrado ejecutado desde que abrio javaw ($nombre)" $_.LastWriteTime }
+    }
+}
+Show-Carga 80 'Revisando DcomLaunch'
+
+$codigoCadenas = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+public static class MtCadenas {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Mbi { public IntPtr Base, AllocBase; public uint AllocProtect, Particion; public IntPtr Tam; public uint Estado, Protect, Tipo; }
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint a, bool h, int id);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern IntPtr VirtualQueryEx(IntPtr p, IntPtr d, out Mbi m, IntPtr n);
+    [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr p, IntPtr d, byte[] b, IntPtr n, out IntPtr leidos);
+    static readonly Regex Patron = new Regex(@"[A-Za-z]:\\[^\x00-\x1f""<>|*?:]{1,200}?\.jar(?![A-Za-z0-9])|[\w.\-]{0,40}doomsday[\w.\-]{0,40}", RegexOptions.IgnoreCase);
+    public static string[] Buscar(int id) {
+        IntPtr p = OpenProcess(0x0410, false, id);
+        if (p == IntPtr.Zero) throw new IOException("Windows no permitio abrir el proceso");
+        HashSet<string> r = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try {
+            long dir = 0; Mbi m; byte[] buf = new byte[1048576];
+            IntPtr tamMbi = new IntPtr(Marshal.SizeOf(typeof(Mbi)));
+            while (r.Count < 200 && VirtualQueryEx(p, new IntPtr(dir), out m, tamMbi) != IntPtr.Zero) {
+                long inicio = m.Base.ToInt64(), largo = m.Tam.ToInt64();
+                // Solo memoria privada confirmada y legible
+                if (m.Estado == 0x1000 && m.Tipo == 0x20000 && (m.Protect & 0x101) == 0) {
+                    for (long o = 0; o < largo; o += buf.Length) {
+                        int n = (int)Math.Min(buf.Length, largo - o); IntPtr leidos;
+                        if (!ReadProcessMemory(p, new IntPtr(inicio + o), buf, new IntPtr(n), out leidos)) continue;
+                        string[] textos = { Encoding.GetEncoding(28591).GetString(buf, 0, n), Encoding.Unicode.GetString(buf, 0, n) };
+                        foreach (string t in textos) foreach (Match x in Patron.Matches(t)) r.Add(x.Value);
+                    }
+                }
+                if (inicio + largo <= dir) break;
+                dir = inicio + largo;
+            }
+        } finally { CloseHandle(p); }
+        return new List<string>(r).ToArray();
+    }
+}
+'@
+try {
+    if (-not ('MtCadenas' -as [type])) { Add-Type -TypeDefinition $codigoCadenas -ErrorAction Stop }
+    [Diagnostics.Process]::EnterDebugMode()
+    $servicio = Get-CimInstance Win32_Service -Filter "Name='DcomLaunch'" -ErrorAction Stop
+    foreach ($cadena in [MtCadenas]::Buscar([int]$servicio.ProcessId)) {
+        $nivel = if ($cadena -match 'doomsday') { 'AMARILLO' } else { 'INFO' }
+        Add-Hallazgo $nivel DCOMLAUNCH $cadena 'cadena en la memoria de DcomLaunch; puede ser anterior a esta sesion y no prueba ejecucion ni inyeccion'
+    }
+}
+catch { $script:Omitido.Add("DcomLaunch: $($_.Exception.GetBaseException().Message)") }
+
+Show-Carga 85 'Verificando librerias'
+# --- Librerias verificadas por SHA-1: se descartan sus avisos amarillos ---
+function Get-HashesVerificados([string[]]$Raices) {
+    $declarados = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $verificadosLib = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($raiz in $Raices) {
+        foreach ($sub in 'versions', 'meta') {
+            $dir = Join-Path $raiz $sub
+            if (-not (Test-Path -LiteralPath $dir)) { continue }
+            foreach ($json in (Get-ChildItem -LiteralPath $dir -Recurse -File -Filter *.json -ErrorAction SilentlyContinue)) {
+                $texto = Get-Content -LiteralPath $json.FullName -Raw -ErrorAction SilentlyContinue
+                foreach ($m in [regex]::Matches([string]$texto, '"sha1"\s*:\s*"([0-9a-fA-F]{40})"')) { [void]$declarados.Add($m.Groups[1].Value) }
+            }
+        }
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $sha = [Security.Cryptography.SHA1]::Create()
+    foreach ($raiz in $Raices) {
+        $libs = Join-Path $raiz 'libraries'
+        if (-not (Test-Path -LiteralPath $libs)) { continue }
+        foreach ($jar in (Get-ChildItem -LiteralPath $libs -Recurse -File -Filter *.jar -ErrorAction SilentlyContinue)) {
+            try {
+                $h = (Get-FileHash -LiteralPath $jar.FullName -Algorithm SHA1).Hash
+                if (-not $declarados.Contains($h)) { continue }
+                [void]$verificadosLib.Add($h)
+                # DLL nativas que LWJGL y JNA extraen de estos JAR a carpetas temporales
+                $zip = [IO.Compression.ZipFile]::OpenRead($jar.FullName)
+                try {
+                    foreach ($e in ($zip.Entries | Where-Object { $_.FullName -like '*.dll' })) {
+                        $s = $e.Open()
+                        try { [void]$verificadosLib.Add([BitConverter]::ToString($sha.ComputeHash($s)).Replace('-', '')) }
+                        finally { $s.Dispose() }
+                    }
+                }
+                finally { $zip.Dispose() }
+            }
+            catch { $script:Omitido.Add("No se pudo verificar la libreria: $($jar.FullName)") }
+        }
+    }
+    return , $verificadosLib
+}
+$raicesLib = @(@($gameDirs) + "$env:APPDATA\.minecraft" + "$env:APPDATA\PrismLauncher" | Select-Object -Unique)
+$hashesLib = Get-HashesVerificados $raicesLib
+$cacheLegitimo = @{}
+function Test-Verificado([string]$Ruta) {
+    # Las entradas internas se escriben como "archivo.jar > ruta/interna"
+    $archivo = ($Ruta -split ' > ')[0]
+    if ($archivo -notmatch '(?i)\.(dll|jar)$') { return $false }
+    if (-not $cacheLegitimo.ContainsKey($archivo)) {
+        $ok = $false
+        try {
+            if ([IO.File]::Exists($archivo)) { $ok = $hashesLib.Contains((Get-FileHash -LiteralPath $archivo -Algorithm SHA1 -ErrorAction Stop).Hash) }
+        }
+        catch {}
+        $cacheLegitimo[$archivo] = $ok
+    }
+    return $cacheLegitimo[$archivo]
+}
+$descartados = 0
+$conservados = New-Object System.Collections.Generic.List[object]
+foreach ($h in $script:Hallazgos) {
+    if ($h.Nivel -eq 'AMARILLO' -and (Test-Verificado ([string]$h.Objeto))) { $descartados++ } else { $conservados.Add($h) }
+}
+$script:Hallazgos = $conservados
+# Las tarjetas de archivo tienen su propio nivel, aparte de los hallazgos
+foreach ($fila in $tabla) {
+    if ($fila.ModTraceNivel -eq 'AMARILLO' -and (Test-Verificado ([string]$fila.Ruta))) { $fila.ModTraceNivel = 'INFO'; $descartados++ }
+}
+Write-Bar "Librerias: $descartados avisos descartados por coincidir con el SHA-1 del json de version" 'Gray' -Always
+
+# --- Prioridad: descargas desde sitios de clientes de trampas ---
+$dominiosTrampas = 'doomsdayclient.com', 'meteorclient.com', 'wurstclient.net', 'liquidbounce.net'
+foreach ($fila in $tabla) {
+    $origen = $null
+    if (-not [Uri]::TryCreate([string]$fila.Origen, [UriKind]::Absolute, [ref]$origen)) { continue }
+    $sitio = $origen.Host
+    if (-not ($dominiosTrampas | Where-Object { $sitio -eq $_ -or $sitio.EndsWith(".$_") })) { continue }
+    $fila.ModTraceNivel = 'ROJO'
+    Add-Hallazgo ROJO REVISAR $fila.Ruta "descargado de un sitio de cliente de trampas ($sitio); no prueba que se haya ejecutado o inyectado"
+}
+# Nombres de la API de Java que usan programas legitimos: quedan como contexto (INFO)
+foreach ($h in $script:Hallazgos) {
+    if ($h.Categoria -eq 'EN_MEMORIA' -and $h.Motivo -match '^TECNICA: (javax/crypto/\S+|defineClass|deleteOnExit|getProtectionDomain|java/net/URLClassLoader|java/lang/ProcessBuilder) en ') {
+        $h.Nivel = 'INFO'
+    }
+}
+
+# --- Reglas de Minecraft, comparadas por el propio script (sin yara64.exe) ---
+$reglasIncluidas = @'
+rule MC_Cheat_Known_Client_Names
+{
+  meta:
+    description = "Known Minecraft client names and package identifiers"
+    category = "minecraft-cheat"
+    confidence = "medium"
+  strings:
+    $s0 = "vape.gg" ascii wide nocase
+    $s1 = "vapeclient" ascii wide nocase
+    $s2 = "VapeClient" ascii wide
+    $s3 = "VapeLite" ascii wide nocase
+    $s4 = "com/sun/jna/z/Main" ascii
+    $s5 = "yCcADi" ascii
+    $s6 = "74.91.125.194" ascii
+    $s7 = "144.217.241.181" ascii
+    $s8 = "Drip" ascii wide nocase
+    $s9 = "rise.today" ascii wide nocase
+    $s10 = "riseclient.com" ascii wide nocase
+    $s11 = "intent.store" ascii wide nocase
+    $s12 = "IntentClient" ascii wide nocase
+    $s13 = "liquidbounce" ascii wide nocase
+    $s14 = "fdp-client" ascii wide nocase
+    $s15 = "meteordevelopment" ascii wide nocase
+    $s16 = "meteor-client" ascii wide nocase
+    $s17 = "meteorclient" ascii wide nocase
+    $s18 = "Wurst" ascii wide nocase
+    $s19 = "Raven" ascii wide nocase
+    $s20 = "cc/novoline" ascii wide nocase
+    $s21 = "novaclient" ascii wide nocase
+    $s22 = "novoware" ascii wide nocase
+    $s23 = "wtf/moonlight" ascii wide nocase
+    $s24 = "astolfo" ascii wide nocase
+    $s25 = "futureClient" ascii wide nocase
+    $s26 = "konas" ascii wide nocase
+    $s27 = "rusherhack" ascii wide nocase
+    $s28 = "exhibition" ascii wide nocase
+    $s29 = "aristois" ascii wide nocase
+    $s30 = "impactclient" ascii wide nocase
+    $s31 = "azura" ascii wide nocase
+    $s32 = "pandaware" ascii wide nocase
+    $s33 = "catlean" ascii wide nocase
+    $s34 = "ArgonClient" ascii wide nocase
+    $s35 = "AsteriaClient" ascii wide nocase
+    $s36 = "PrestigeClient" ascii wide nocase
+    $s37 = "GypsyClient" ascii wide nocase
+    $s38 = "XenonClient" ascii wide nocase
+    $s39 = "GrimClient" ascii wide nocase
+    $s40 = "doomsdayclient" ascii wide nocase
+    $s41 = "dqrkis.xyz" ascii wide nocase
+    $s42 = "VirginClient" ascii wide nocase
+    $s43 = "/tcpnodelaymod/COM1" ascii
+    $s44 = "/AVIX-Config" ascii
+    $s45 = "trumpclientftw_bape" ascii
+    $s46 = "dg82fo.pw" ascii
+    $s47 = "nG@W" ascii
+    $s48 = "G0ttaDipMen.java" ascii
+    $s49 = "Harambe.png" ascii
+    $s50 = "czaarek99" ascii
+    $s51 = "+(M0G.V" ascii
+    $s52 = "dinkio" ascii
+    $s53 = "Sa_Vc" ascii
+    $s54 = "5d@56" ascii
+    $s55 = "TCNH$1" ascii
+    $s56 = "onetap.cc" ascii
+    $s57 = "bspkrs.IlIIIlIlIllIIlllIllIllIII" ascii
+    $s58 = "/a.class:::0" ascii
+    $s59 = "hi.a2" ascii
+    $s60 = "0SO1Lk2KASxzsd" ascii
+    $s61 = "kc((k" ascii
+  condition:
+    2 of them
+}
+
+rule MC_Cheat_Client_Package_And_Resource_Fingerprints
+{
+  meta:
+    description = "Package paths and resource fingerprints associated with cheat clients"
+    category = "minecraft-cheat"
+    confidence = "medium"
+  strings:
+    $s0 = "com/alan/clients" ascii wide nocase
+    $s1 = "club/maxstats" ascii wide nocase
+    $s2 = "me/zeroeightsix/kami" ascii wide nocase
+    $s3 = "net/ccbluex" ascii wide nocase
+    $s4 = "today/opai" ascii wide nocase
+    $s5 = "org/chainlibs/module/impl/modules" ascii wide nocase
+    $s6 = "xyz/greaj" ascii wide nocase
+    $s7 = "com/cheatbreaker" ascii wide nocase
+    $s8 = "com/moonsworth" ascii wide nocase
+    $s9 = "dev.krypton" ascii wide nocase
+    $s10 = "dev/krypton" ascii wide nocase
+    $s11 = "skid.krypton" ascii wide nocase
+    $s12 = "skid/krypton" ascii wide nocase
+    $s13 = "phantom-refmap.json" ascii wide nocase
+    $s14 = "client-refmap.json" ascii wide nocase
+    $s15 = "cheat-refmap.json" ascii wide nocase
+    $s16 = "org.chainlibs.module.impl.modules.Crystal." ascii wide
+    $s17 = "org.chainlibs.module.impl.modules.Blatant." ascii wide
+    $s18 = "imgui.binding" ascii wide nocase
+    $s19 = "imgui.gl3" ascii wide nocase
+    $s20 = "imgui.glfw" ascii wide nocase
+    $s21 = "com/sun/jna/z/Main" ascii
+    $s22 = "net/minecraft/injection" ascii wide nocase
+  condition:
+    2 of them
+}
+
+rule MC_Cheat_Crystal_And_Anchor_Modules
+{
+  meta:
+    description = "Distinctive CrystalAura and AnchorAura implementation strings"
+    category = "minecraft-cheat"
+    confidence = "medium"
+  strings:
+    $s0 = "dontPlaceCrystal" ascii wide nocase
+    $s1 = "dontBreakCrystal" ascii wide nocase
+    $s2 = "canPlaceCrystalServer" ascii wide nocase
+    $s3 = "autoCrystalPlaceClock" ascii wide nocase
+    $s4 = "CrystalAura" ascii wide nocase
+    $s5 = "AnchorAura" ascii wide nocase
+    $s6 = "DoubleAnchor" ascii wide nocase
+    $s7 = "SafeAnchor" ascii wide nocase
+    $s8 = "AnchorAction" ascii wide nocase
+    $s9 = "placeInterval" ascii wide nocase
+    $s10 = "breakInterval" ascii wide nocase
+    $s11 = "holdCrystal" ascii wide nocase
+    $s12 = "PLACE_CRYSTAL" ascii wide
+    $s13 = "BREAK_CRYSTAL" ascii wide
+    $s14 = "DOUBLE_RIGHTCLICK_FIRST" ascii wide
+    $s15 = "DOUBLE_RIGHTCLICK_SECOND" ascii wide
+    $s16 = "ROTATING_DOWN" ascii wide
+    $s17 = "ROTATING_BACK" ascii wide
+    $s18 = "LWFH Crystal" ascii wide nocase
+    $s19 = "WalksyCrystalOptimizerMod" ascii wide nocase
+  condition:
+    3 of them
+}
+
+rule MC_Cheat_Combat_And_Aim_Modules
+{
+  meta:
+    description = "Combat, aim and reach cheat module identifiers"
+    category = "minecraft-cheat"
+    confidence = "low-medium"
+  strings:
+    $s0 = "KillAura" ascii wide nocase
+    $s1 = "ClickAura" ascii wide nocase
+    $s2 = "MultiAura" ascii wide nocase
+    $s3 = "ForceField" ascii wide nocase
+    $s4 = "LegitAura" ascii wide nocase
+    $s5 = "AimAssist" ascii wide nocase
+    $s6 = "AimBot" ascii wide nocase
+    $s7 = "AutoAim" ascii wide nocase
+    $s8 = "SilentAim" ascii wide nocase
+    $s9 = "AimLock" ascii wide nocase
+    $s10 = "HeadSnap" ascii wide nocase
+    $s11 = "TriggerBot" ascii wide nocase
+    $s12 = "ReachHack" ascii wide nocase
+    $s13 = "ExtendReach" ascii wide nocase
+    $s14 = "LongReach" ascii wide nocase
+    $s15 = "HitboxExpand" ascii wide nocase
+    $s16 = "BowAimbot" ascii wide nocase
+    $s17 = "BowSpam" ascii wide nocase
+    $s18 = "AutoCrit" ascii wide nocase
+    $s19 = "CriticalHit" ascii wide nocase
+    $s20 = "SpoofRotation" ascii wide nocase
+    $s21 = "SilentRotations" ascii wide nocase
+    $s22 = "findKnockbackSword" ascii wide nocase
+    $s23 = "attackRegisteredThisClick" ascii wide nocase
+  condition:
+    4 of them
+}
+
+rule MC_Cheat_Movement_And_Player_Modules
+{
+  meta:
+    description = "Movement, player and world cheat module identifiers"
+    category = "minecraft-cheat"
+    confidence = "low"
+  strings:
+    $s0 = "FlyHack" ascii wide nocase
+    $s1 = "CreativeFlight" ascii wide nocase
+    $s2 = "BoatFly" ascii wide nocase
+    $s3 = "PacketFly" ascii wide nocase
+    $s4 = "AirJump" ascii wide nocase
+    $s5 = "SpeedHack" ascii wide nocase
+    $s6 = "BHop" ascii wide nocase
+    $s7 = "BunnyHop" ascii wide nocase
+    $s8 = "AntiFall" ascii wide nocase
+    $s9 = "NoFallDamage" ascii wide nocase
+    $s10 = "StepHack" ascii wide nocase
+    $s11 = "FastClimb" ascii wide nocase
+    $s12 = "WaterWalk" ascii wide nocase
+    $s13 = "LiquidWalk" ascii wide nocase
+    $s14 = "LavaWalk" ascii wide nocase
+    $s15 = "NoSlow" ascii wide nocase
+    $s16 = "NoWeb" ascii wide nocase
+    $s17 = "WallHack" ascii wide nocase
+    $s18 = "ElytraSpeed" ascii wide nocase
+    $s19 = "ScaffoldWalk" ascii wide nocase
+    $s20 = "FastBridge" ascii wide nocase
+    $s21 = "AutoBridge" ascii wide nocase
+    $s22 = "Nuker" ascii wide nocase
+    $s23 = "InstantBreak" ascii wide nocase
+    $s24 = "PlayerESP" ascii wide nocase
+    $s25 = "MobESP" ascii wide nocase
+    $s26 = "ItemESP" ascii wide nocase
+    $s27 = "StorageESP" ascii wide nocase
+    $s28 = "ChestESP" ascii wide nocase
+    $s29 = "XRayHack" ascii wide nocase
+    $s30 = "OreFinder" ascii wide nocase
+    $s31 = "NewChunks" ascii wide nocase
+    $s32 = "ChestStealer" ascii wide nocase
+    $s33 = "InvManager" ascii wide nocase
+    $s34 = "AutoSprint" ascii wide nocase
+    $s35 = "AutoTotem" ascii wide nocase
+    $s36 = "AutoPot" ascii wide nocase
+    $s37 = "AutoArmor" ascii wide nocase
+    $s38 = "AutoClicker" ascii wide nocase
+    $s39 = "JNativeHook" ascii wide nocase
+  condition:
+    5 of them
+}
+
+rule MC_Cheat_Bypass_And_Packet_Modules
+{
+  meta:
+    description = "Anti-cheat bypass, packet manipulation and client hiding indicators"
+    category = "minecraft-cheat"
+    confidence = "low-medium"
+  strings:
+    $s0 = "GrimBypass" ascii wide nocase
+    $s1 = "VulcanBypass" ascii wide nocase
+    $s2 = "MatrixBypass" ascii wide nocase
+    $s3 = "AACBypass" ascii wide nocase
+    $s4 = "VerusDisabler" ascii wide nocase
+    $s5 = "IntaveBypass" ascii wide nocase
+    $s6 = "WatchdogBypass" ascii wide nocase
+    $s7 = "PacketMine" ascii wide nocase
+    $s8 = "PacketWalk" ascii wide nocase
+    $s9 = "PacketSneak" ascii wide nocase
+    $s10 = "PacketCancel" ascii wide nocase
+    $s11 = "PacketDupe" ascii wide nocase
+    $s12 = "PacketSpam" ascii wide nocase
+    $s13 = "FakeLag" ascii wide nocase
+    $s14 = "FakeLatency" ascii wide nocase
+    $s15 = "FakePing" ascii wide nocase
+    $s16 = "PingSpoof" ascii wide nocase
+    $s17 = "PositionSpoof" ascii wide nocase
+    $s18 = "SelfDestruct" ascii wide nocase
+    $s19 = "HideClient" ascii wide nocase
+  condition:
+    3 of them
+}
+
+rule MC_Cheat_Configuration_And_UI_Fingerprints
+{
+  meta:
+    description = "Distinctive cheat configuration labels and UI strings"
+    category = "minecraft-cheat"
+    confidence = "medium when multiple strings match"
+  strings:
+    $s0 = "No Bounce" ascii wide nocase
+    $s1 = "Place Delay" ascii wide nocase
+    $s2 = "Break Delay" ascii wide nocase
+    $s3 = "Place Chance" ascii wide nocase
+    $s4 = "Break Chance" ascii wide nocase
+    $s5 = "Stop On Kill" ascii wide nocase
+    $s6 = "Anti Weakness" ascii wide nocase
+    $s7 = "Particle Chance" ascii wide nocase
+    $s8 = "Trigger Key" ascii wide nocase
+    $s9 = "Switch Delay" ascii wide nocase
+    $s10 = "Silent Rotations" ascii wide nocase
+    $s11 = "Smooth Rotations" ascii wide nocase
+    $s12 = "Rotation Speed" ascii wide nocase
+    $s13 = "Easing Strength" ascii wide nocase
+    $s14 = "Click Simulation" ascii wide nocase
+    $s15 = "Glowstone Delay" ascii wide nocase
+    $s16 = "Explode Delay" ascii wide nocase
+    $s17 = "Reach Distance" ascii wide nocase
+    $s18 = "Min Fall Speed" ascii wide nocase
+    $s19 = "Require Elytra" ascii wide nocase
+    $s20 = "Check Line of Sight" ascii wide nocase
+    $s21 = "Require Crit" ascii wide nocase
+    $s22 = "Predict Damage" ascii wide nocase
+    $s23 = "Force Totem" ascii wide nocase
+    $s24 = "Loot Yeeter" ascii wide nocase
+    $s25 = "Horizontal Aim Speed" ascii wide nocase
+    $s26 = "Vertical Aim Speed" ascii wide nocase
+    $s27 = "Fake Punch" ascii wide nocase
+    $s28 = "Auto Inventory Totem" ascii wide nocase
+    $s29 = "Stay Open For" ascii wide nocase
+  condition:
+    5 of them
+}
+
+rule MC_Cheat_Obfuscator_Indicators
+{
+  meta:
+    description = "Known Java obfuscator markers found in cheat JAR analysis"
+    category = "obfuscation"
+    confidence = "low - obfuscation alone is not evidence of cheating"
+  strings:
+    $s0 = "Skidfuscator" ascii wide nocase
+    $s1 = "dev/skidfuscator" ascii wide nocase
+    $s2 = "Paramorphism" ascii wide nocase
+    $s3 = "dev/paramorphism" ascii wide nocase
+    $s4 = "Radon Obfuscator" ascii wide nocase
+    $s5 = "me/itzsomebody/radon" ascii wide nocase
+    $s6 = "Caesium Obfuscator" ascii wide nocase
+    $s7 = "dev/sim0n/caesium" ascii wide nocase
+    $s8 = "Bozar Obfuscator" ascii wide nocase
+    $s9 = "com/bozar" ascii wide nocase
+    $s10 = "Branchlock" ascii wide nocase
+    $s11 = "Binscure" ascii wide nocase
+    $s12 = "superblaubeere27" ascii wide nocase
+    $s13 = "Qprotect" ascii wide nocase
+    $s14 = "ZelixKlassMaster" ascii wide nocase
+    $s15 = "StringerJavaObfuscator" ascii wide nocase
+    $s16 = "JNIC" ascii wide nocase
+    $s17 = "ScutiObf" ascii wide nocase
+    $s18 = "SmokeObf" ascii wide nocase
+  condition:
+    2 of them
+}
+'@
+$reglasMc = foreach ($bloque in [regex]::Matches($reglasIncluidas, '(?ms)^rule (\w+).*?^\s*(\d+) of them')) {
+    [pscustomobject]@{
+        Nombre = $bloque.Groups[1].Value
+        Minimo = [int]$bloque.Groups[2].Value
+        Cadenas = @(foreach ($m in [regex]::Matches($bloque.Value, '(?m)^\s*\$\w+ = "(.*)" ([a-z ]+?)\r?$')) {
+                $texto = $m.Groups[1].Value
+                $modos = $m.Groups[2].Value
+                $formas = @($texto)
+                # "wide" = cada caracter seguido de un byte cero
+                if ($modos -match 'wide') { $formas += -join ($texto.ToCharArray() | ForEach-Object { "$_$([char]0)" }) }
+                [pscustomobject]@{
+                    Formas = $formas
+                    Comparacion = if ($modos -match 'nocase') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+                }
+            })
+    }
+}
+# Motor Aho-Corasick: busca todas las cadenas en una sola pasada por archivo
+$codigoReglas = @'
+using System;
+using System.Collections.Generic;
+public class MtReglas {
+    class Nodo {
+        public Dictionary<byte, Nodo> Hijos = new Dictionary<byte, Nodo>();
+        public Nodo Falla;
+        public List<int> Salidas = new List<int>();
+    }
+    readonly Nodo raiz = new Nodo();
+    readonly Nodo[] inicio = new Nodo[256];
+    readonly List<byte[]> patrones = new List<byte[]>();
+    readonly List<bool> sinCaso = new List<bool>();
+    readonly List<int> ids = new List<int>();
+    static byte Min(byte b) { return (b >= 65 && b <= 90) ? (byte)(b + 32) : b; }
+    public void Agregar(string texto, bool nocase, int id) {
+        byte[] p = new byte[texto.Length];
+        Nodo n = raiz;
+        for (int i = 0; i < p.Length; i++) {
+            p[i] = (byte)texto[i];
+            Nodo h;
+            if (!n.Hijos.TryGetValue(Min(p[i]), out h)) { h = new Nodo(); n.Hijos[Min(p[i])] = h; }
+            n = h;
+        }
+        n.Salidas.Add(patrones.Count);
+        patrones.Add(p); sinCaso.Add(nocase); ids.Add(id);
+    }
+    public void Preparar() {
+        Queue<Nodo> cola = new Queue<Nodo>();
+        for (int b = 0; b < 256; b++) inicio[b] = raiz;
+        raiz.Falla = raiz;
+        foreach (KeyValuePair<byte, Nodo> h in raiz.Hijos) { h.Value.Falla = raiz; inicio[h.Key] = h.Value; cola.Enqueue(h.Value); }
+        while (cola.Count > 0) {
+            Nodo n = cola.Dequeue();
+            foreach (KeyValuePair<byte, Nodo> h in n.Hijos) {
+                Nodo f = n.Falla, destino;
+                while (f != raiz && !f.Hijos.ContainsKey(h.Key)) f = f.Falla;
+                h.Value.Falla = f.Hijos.TryGetValue(h.Key, out destino) ? destino : raiz;
+                h.Value.Salidas.AddRange(h.Value.Falla.Salidas);
+                cola.Enqueue(h.Value);
+            }
+        }
+    }
+    public void Buscar(byte[] datos, bool[] halladas) {
+        Nodo n = raiz;
+        for (int i = 0; i < datos.Length; i++) {
+            byte b = Min(datos[i]);
+            Nodo h = null;
+            while (n != raiz && !n.Hijos.TryGetValue(b, out h)) n = n.Falla;
+            n = (n == raiz) ? inicio[b] : h;
+            for (int k = 0; k < n.Salidas.Count; k++) {
+                int j = n.Salidas[k];
+                if (halladas[ids[j]]) continue;
+                if (!sinCaso[j]) {
+                    // Las cadenas sensibles a mayusculas se confirman byte a byte
+                    byte[] p = patrones[j]; int o = i - p.Length + 1, x = 0;
+                    while (x < p.Length && datos[o + x] == p[x]) x++;
+                    if (x < p.Length) continue;
+                }
+                halladas[ids[j]] = true;
+            }
+        }
+    }
+}
+'@
+if (-not ('MtReglas' -as [type])) { Add-Type -TypeDefinition $codigoReglas -ErrorAction Stop }
+$motor = New-Object MtReglas
+$totalCadenas = 0
+foreach ($regla in $reglasMc) {
+    $regla | Add-Member -NotePropertyName Ids -NotePropertyValue (New-Object System.Collections.Generic.List[int])
+    foreach ($cadena in $regla.Cadenas) {
+        foreach ($forma in $cadena.Formas) { $motor.Agregar($forma, ($cadena.Comparacion -eq [StringComparison]::OrdinalIgnoreCase), $totalCadenas) }
+        $regla.Ids.Add($totalCadenas)
+        $totalCadenas++
+    }
+}
+$motor.Preparar()
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$latin = [Text.Encoding]::GetEncoding(28591)
+$objetivos = @(@($tabla | ForEach-Object { ([string]$_.Ruta -split ' > ')[0] }) +
+    @($script:Hallazgos | Where-Object { $_.Categoria -eq 'CARGADO_EN_JAVAW' } | ForEach-Object { [string]$_.Objeto }) |
+    Where-Object { $_ -match '(?i)\.(jar|jar\.disabled|dll|exe)$' -and [IO.File]::Exists($_) -and -not (Test-Verificado $_) } |
+    Sort-Object -Unique)
+Write-Bar "Reglas Minecraft: $($objetivos.Count) archivos" 'Gray' -Always
+$revisados = 0
+foreach ($objetivo in $objetivos) {
+    try {
+        $revisados++
+        Show-Carga (90 + [int](8 * $revisados / $objetivos.Count)) "Reglas Minecraft: $revisados de $($objetivos.Count)"
+        if ((New-Object IO.FileInfo($objetivo)).Length -gt 200MB) { throw 'supera 200 MB' }
+        $crudo = [IO.File]::ReadAllBytes($objetivo)
+        $halladas = New-Object 'bool[]' $totalCadenas
+        $motor.Buscar($crudo, $halladas)
+        if ($objetivo -match '(?i)\.jar(\.disabled)?$') {
+
+            $pendientes = New-Object System.Collections.Queue
+            $pendientes.Enqueue($crudo)
+            $leidos = 0L
+            while ($pendientes.Count -and $leidos -lt 200MB) {
+                $zip = New-Object IO.Compression.ZipArchive((New-Object IO.MemoryStream(, [byte[]]$pendientes.Dequeue())))
+                try {
+                    foreach ($entrada in $zip.Entries) {
+                        if ($entrada.Length -gt 20MB -or $leidos -ge 200MB) { continue }
+                        $memoria = New-Object IO.MemoryStream
+                        $flujo = $entrada.Open()
+                        try { $flujo.CopyTo($memoria) } finally { $flujo.Dispose() }
+                        $datos = $memoria.ToArray()
+                        $leidos += $datos.Length
+                        $motor.Buscar($latin.GetBytes($entrada.FullName), $halladas)
+                        $motor.Buscar($datos, $halladas)
+                        if ($entrada.FullName -like '*.jar') { $pendientes.Enqueue($datos) }
+                    }
+                }
+                finally { $zip.Dispose() }
+            }
+        }
+        $coincidencias = foreach ($regla in $reglasMc) {
+            $total = 0
+            foreach ($id in $regla.Ids) { if ($halladas[$id]) { $total++ } }
+            if ($total -ge $regla.Minimo) { $regla.Nombre }
+        }
+        if ($coincidencias) {
+            Add-Hallazgo AMARILLO REGLAS_MC $objetivo "reglas: $(@($coincidencias) -join ', '); coincidencia de cadenas, no prueba de cheat ni de ejecucion"
+        }
+    }
+    catch { $script:Omitido.Add("Reglas Minecraft: no se pudo revisar ${objetivo}: $($_.Exception.Message)") }
+}
+
+if ($JavaLimpio) {
+    $referencia = @{}
+    foreach ($f in (Get-ChildItem -LiteralPath $JavaLimpio -Recurse -File -Filter *.jar -ErrorAction SilentlyContinue)) {
+        $referencia[(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash] = $f.Name
+    }
+    if (-not $referencia.Count) { $script:Omitido.Add("JavaLimpio: no se encontraron JAR en $JavaLimpio") }
+    $iguales = @{}
+    foreach ($fila in $tabla) {
+        $ruta = [string]$fila.Ruta
+        if ($ruta -notmatch '(?i)\\lib\\[^>]*\.jar$' -or -not [IO.File]::Exists($ruta)) { continue }
+
+        if ($referencia[(Get-FileHash -LiteralPath $ruta -Algorithm SHA256).Hash] -ne [IO.Path]::GetFileName($ruta)) { continue }
+        $iguales[$ruta] = $true
+        if ($fila.ModTraceNivel -eq 'AMARILLO') { $fila.ModTraceNivel = 'INFO' }
+    }
+    foreach ($h in $script:Hallazgos) {
+        if ($h.Nivel -eq 'AMARILLO' -and $iguales.ContainsKey([string]$h.Objeto)) { $h.Nivel = 'INFO' }
+    }
+}
+
+$unicos = [ordered]@{}
+$n = 0
+foreach ($h in $script:Hallazgos) {
+    $n++
+    $clave = if ($h.Objeto -match '(?i)\.(dll|jar|exe)$') { "$($h.Categoria)|$($h.Objeto)" } else { "unico$n" }
+    if (-not $unicos.Contains($clave)) { $unicos[$clave] = $h; continue }
+    $previo = $unicos[$clave]
+    if ($previo.Motivo -notlike "*$([Management.Automation.WildcardPattern]::Escape($h.Motivo))*") { $previo.Motivo += " + $($h.Motivo)" }
+    if ($h.Nivel -eq 'ROJO' -or ($h.Nivel -eq 'AMARILLO' -and $previo.Nivel -ne 'ROJO')) { $previo.Nivel = $h.Nivel }
+}
+$script:Hallazgos = New-Object System.Collections.Generic.List[object]
+foreach ($h in $unicos.Values) { $script:Hallazgos.Add($h) }
+$desde = $javas | ForEach-Object { $_.CreationDate } | Where-Object { $_ } | Sort-Object | Select-Object -First 1
+foreach ($h in $script:Hallazgos) {
+    $alcance = if ($h.Categoria -in 'EN_MEMORIA', 'CARGADO_EN_JAVAW', 'INYECCION', 'JVM', 'ACCESO_A_JAVAW', 'PROCESO') { 'INSTANCIA' }
+    elseif (-not $h.Hora -or -not $desde) { 'SIN_HORA' }
+    elseif ($h.Hora -ge $desde) { 'DURANTE' }
+    else { 'HISTORICO' }
+    $h.Motivo = "[$alcance] $($h.Motivo)"
 }
 
 $reportFindings = @($script:Hallazgos.ToArray())
@@ -2565,6 +3383,28 @@ if ($scanSummary.NoRevisado -gt $noRevisadosMostrar.Count) {
 }
 if (-not $jars.Count) { Write-Bar '[UNCHECKED] No JAR files were analyzed; provide a mods folder path.' 'Yellow' }
 
+Write-Progress -Activity 'ModTrace' -Completed
+$abrirReporte = $false
+while (-not $NoPause -and -not $Exportar) {
+    Write-Host ''
+    Write-Host '  [1] Ver todos los hallazgos ROJOS y AMARILLOS' -ForegroundColor Cyan
+    Write-Host '  [2] Exportar reporte (JSON y HTML) y abrirlo' -ForegroundColor Cyan
+    $opcion = (Read-Host '  Opcion (Enter = salir)').Trim()
+    if (-not $opcion) { break }
+    switch ($opcion) {
+        '1' {
+            $script:Hallazgos | Where-Object { $_.Nivel -in 'ROJO', 'AMARILLO' } |
+                Sort-Object @{ Expression = { $_.Nivel -ne 'ROJO' } } |
+                Format-List Nivel, Categoria, Objeto, Motivo, Hora | Out-Host
+        }
+        '2' {
+            $Exportar = Join-Path ([Environment]::GetFolderPath('Desktop')) 'ModTrace'
+            $abrirReporte = $true
+        }
+        default { Write-Host '  Opcion no valida.' -ForegroundColor Yellow }
+    }
+}
+
 if ($Exportar) {
     try {
         $null = New-Item -ItemType Directory -Path $Exportar -Force -ErrorAction Stop
@@ -2717,8 +3557,9 @@ if ($Exportar) {
         $htmlLines.Add('</details><footer>Local report. No known indicators does not mean the system is clean. Yellow indicators require context; a Modrinth hash match is not a security guarantee.</footer></main></body></html>')
         $htmlLines | Set-Content -LiteralPath "$base.html" -Encoding UTF8
         Write-Bar "Report: $base.json and .html" 'Cyan'
+        if ($abrirReporte) { Invoke-Item -LiteralPath "$base.html" }
     }
     catch { Write-Bar "Export failed: $($_.Exception.Message)" 'Red' }
 }
 
-if (-not $NoPause) { Write-Host ''; $null = Read-Host '  Press Enter to exit' }
+if (-not $NoPause -and $Exportar) { Write-Host ''; $null = Read-Host '  Press Enter to exit' }
